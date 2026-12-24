@@ -1,6 +1,6 @@
 ---
 name: babysit-pr
-description: Use when the user asks to monitor, watch, or babysit a PR.
+description: Use when the user asks to monitor, watch, or babysit a PR, or to wait on its CI.
 argument-hint: "[pr]"
 ---
 
@@ -12,9 +12,13 @@ All the repos we work in have various AI review bots. They're helpful, even if t
 
 Never write your own poll loop, `until`/`while` script, `sleep N && gh pr checks`, or bare
 `gh pr checks --watch`. Hand-rolled watchers keep reading the previous commit's checks, mistake a
-failed `gh` call for "all done", spin forever on a failed check, and miss review comments. The git
-plugin's hook blocks GitHub poll loops and any `sleep` over 30s. Pick the first option your harness
-has:
+failed `gh` call for "all done", spin forever on a failed check, and miss review comments. The
+`guard-pr-poll.sh` hook blocks GitHub poll loops and any `sleep` over 30s.
+
+**Check before every wait.** A PR often finishes while you work, and a watcher only sees what
+happens after it starts. Run `node "${CLAUDE_SKILL_DIR}/scripts/pr-wait.mts" <pr> --timeout 0` once
+(if `${CLAUDE_SKILL_DIR}` was not substituted, use the "Base directory for this skill" path). Act on
+any status but `timeout`. On `timeout`, pick the first option your harness has:
 
 1. **T3 Code** (`watch_pull_request` is available): call it with the PR URL and end your turn. T3
    wakes you when checks finish, someone comments, or the branch conflicts. Call
@@ -29,14 +33,12 @@ has:
    node "${CLAUDE_SKILL_DIR}/scripts/pr-wait.mts" <pr-number-or-url> [--repo owner/name] [--timeout 30m]
    ```
 
-   If `${CLAUDE_SKILL_DIR}` was not substituted, use the "Base directory for this skill" path.
-
 | Exit | `status` | Do this |
 |---|---|---|
 | 0 | `green` | Required checks pass on the head commit and no bot is still awaited. Done, see below. |
 | 1 | `failing` | Fix the checks in `checks.failed`, push, wait again. |
 | 2 | `feedback` | Handle `feedback`, wait again. |
-| 3 | `timeout` | Report what is still `pending` and ask whether to keep waiting. |
+| 3 | `timeout` | After the one-time check: start the wait. After a wait: report what is still `pending` and ask whether to keep waiting. |
 | 4 | `error` | `gh` failed three polls in a row. Report `error`, do not guess the state. |
 | 5 | `stopped` | `reason` is `head-moved`, `closed` or `merged`. Re-read the PR before doing anything else. |
 | 6 | `conflict` | The branch conflicts with its base. Rebase, push, wait again. |
@@ -64,6 +66,19 @@ limit is separate and usually has room: read the PR with `gh api repos/<owner>/<
 and checks with `gh api repos/<owner>/<repo>/commits/<sha>/check-runs`. Check
 `gh api rate_limit --jq .resources.graphql` before you start watching again, and never re-watch in
 a tight loop.
+
+## Stacked PRs
+
+If `gh stack view --json 2>/dev/null` exits 0, the PR is one layer of a stack. Read
+[`../create-pull-request/references/stacked-prs.md`](../create-pull-request/references/stacked-prs.md)
+and then:
+
+- Watch every open layer, not just the one you were handed. Under T3 that means one
+  `watch_pull_request` per layer; elsewhere, one waiter per layer.
+- A fix belongs on the layer that owns the code, even if the comment landed on a layer above it.
+  Then rebase upstack and push the whole stack.
+- On `conflict`, or when `main` moves, run `gh stack sync`, not a plain rebase.
+- A layer is done when it is green. The stack is done when every layer is.
 
 ## What to do with it
 

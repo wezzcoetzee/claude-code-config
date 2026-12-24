@@ -25,7 +25,7 @@ must_check:                           # repo invariants the finder verifies as d
   - "MJML serializer and deserializer stay aligned: a toMjml change needs the matching mapping"
   - "undo/redo history stays bounded and immutable"
 standards_skills:                     # named skills the post stage may cite for standards findings
-  - vsai-vetsoft-typescript
+  - my-standards-typescript
 ```
 
 Format: flat `key: value`. Lists as indented `- item` lines or inline `[a, b]`. `#` starts a

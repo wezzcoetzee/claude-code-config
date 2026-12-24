@@ -30,7 +30,7 @@ If the suite is failing before you touch anything, stop and report. Cleanup on a
 
 Read the tests alongside the code they cover. For large repos, fan out `code-auditor` subagents with the `cleanup` rubric, one per directory with disjoint ownership. They return findings only; you make the edits.
 
-Look for:
+A test earns its place only when it guards a business rule, edge case, or error path; a bug that happened, so it can't happen again; or a contract other code depends on. Everything else is a candidate. Look for:
 
 - **Dead code.** Unexported or unreferenced functions, types, constants, files, flags, and endpoints. Confirm with a repo-wide search (including reflection, string lookups, config, codegen inputs, and public API surface) before calling anything dead. Exported symbols in a library are live unless you can prove no consumer exists.
 - **Tests of dead code.** A symbol whose only caller is a test is a candidate. If it passes the same liveness checks as other dead code, remove the symbol and its tests together.

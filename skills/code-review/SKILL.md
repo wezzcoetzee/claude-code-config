@@ -1,13 +1,13 @@
 ---
 name: code-review
-description: Use when the user pastes one or more GitHub PR URLs and asks for a review, or runs `/code-review <pr-url>`. Launches one background review workflow per PR and posts the review to GitHub.
-argument-hint: "<pr-url>... [--dry-run] [--force]"
+description: Use when the user asks to review code, a pull request, or a PR URL. With no URL, reviews the open PR for the current branch.
+argument-hint: "[<pr-url>...] [--dry-run] [--force]"
 model: haiku
 ---
 
 # code-review
 
-Slim dispatcher for the team's review engine. Parses PR URLs, launches one background Workflow
+Slim dispatcher for the team's review engine. Parses PR URLs (or finds the current branch's PR), launches one background Workflow
 per PR, prints one status row per PR when the batch completes.
 
 ## Pre-conditions
@@ -31,7 +31,12 @@ per PR, prints one status row per PR when the batch completes.
 
 Accept `https://github.com/<owner>/<repo>/pull/<n>` (trailing path or fragment allowed). Reject
 anything else with a one-line error. Flags anywhere in the arguments: `--dry-run` (alias
-`--preview`), `--force`. If no valid URL remains, print `No valid GitHub PR URLs provided.` and stop.
+`--preview`), `--force`.
+
+With no URL at all, review the open PR for the current branch: `gh pr view --json url --jq .url`.
+If that finds no PR, print `No PR for this branch. Open one with /create-pull-request, or pass a PR URL.`
+and stop. Never fall back to reviewing the local diff in this session. If URLs were given but none
+is valid, print `No valid GitHub PR URLs provided.` and stop.
 
 ## Step 2: stage the script (once per batch)
 
@@ -88,7 +93,7 @@ Status lines:
 - `posted: approve` · `posted: approve: N nits` · `posted: comment: N findings`
 - `dry-run: ...` (same shapes, nothing posted)
 - `skipped: <reason>`: closed-or-merged, prototype, draft, bot-author, already-reviewed,
-  base-merge-only, too-large, already-posted-at-head-sha.
+  base-merge-only, too-large, already-posted-at-head-sha, head-moved.
 - `failed: <reason>`
 
 ## Step 4: table

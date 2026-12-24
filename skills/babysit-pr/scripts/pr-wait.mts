@@ -28,10 +28,11 @@ const EXCERPT_LENGTH = 200;
 
 /**
  * Agents post as the user, so the login alone cannot tell an agent's reply from the user's own
- * comment. These markers identify agent output: the `address-pr-comments` reply header and the
- * `code-review` review footer. Anything else from your login counts as you talking to the agent.
+ * comment. These markers identify agent output: the `address-pr-comments` reply header, the
+ * `code-review` review footer, and a hidden `babysit-pr` reply marker.
+ * Anything else from your login counts as you talking to the agent.
  */
-const AGENT_MARKERS = /RESPONDING ON BEHALF OF|Reviewed using Hyperion shared code review skill|universal-review:/;
+const AGENT_MARKERS = /RESPONDING ON BEHALF OF|Reviewed using Hyperion shared code review skill|universal-review:|<!-- babysit-pr -->/;
 
 const QUERY = `
 query($owner: String!, $repo: String!, $pr: Int!) {
@@ -46,8 +47,8 @@ query($owner: String!, $repo: String!, $pr: Int!) {
           pageInfo { hasNextPage }
           nodes {
             __typename
-            ... on CheckRun { name status conclusion detailsUrl isRequired(pullRequestNumber: $pr) }
-            ... on StatusContext { context state targetUrl isRequired(pullRequestNumber: $pr) }
+            ... on CheckRun { name status conclusion completedAt detailsUrl isRequired(pullRequestNumber: $pr) }
+            ... on StatusContext { context state createdAt targetUrl isRequired(pullRequestNumber: $pr) }
           }
         } }
       } } }
@@ -78,6 +79,7 @@ interface CheckRunNode {
   name: string;
   status: string;
   conclusion: string | null;
+  completedAt: string | null;
   detailsUrl: string | null;
   isRequired: boolean;
 }
@@ -86,6 +88,7 @@ interface StatusContextNode {
   __typename: "StatusContext";
   context: string;
   state: string;
+  createdAt: string;
   targetUrl: string | null;
   isRequired: boolean;
 }
@@ -134,6 +137,7 @@ export interface Check {
   outcome: "pass" | "fail" | "pending";
   required: boolean;
   url: string | null;
+  finishedAt: string | null;
 }
 
 export interface Feedback {
@@ -152,6 +156,8 @@ export interface Assessment {
   unresolvedThreads: number;
   /** Bots asked to review, or that reviewed an earlier commit of this PR but not the head yet. */
   awaitedBots: string[];
+  /** Bots with an open review request. */
+  requestedBots: string[];
   /** Lists GitHub cut short, so the counts may be incomplete. */
   truncated: string[];
 }
@@ -164,10 +170,11 @@ export function toCheck(node: CheckRunNode | StatusContextNode): Check {
   if (node.__typename === "CheckRun") {
     const outcome =
       node.status !== "COMPLETED" ? "pending" : PASSING_CONCLUSIONS.has(node.conclusion ?? "") ? "pass" : "fail";
-    return { name: node.name, outcome, required: node.isRequired, url: node.detailsUrl };
+    return { name: node.name, outcome, required: node.isRequired, url: node.detailsUrl, finishedAt: node.completedAt };
   }
   const outcome = PENDING_STATES.has(node.state) ? "pending" : PASSING_STATES.has(node.state) ? "pass" : "fail";
-  return { name: node.context, outcome, required: node.isRequired, url: node.targetUrl };
+  const finishedAt = outcome === "pending" ? null : node.createdAt;
+  return { name: node.context, outcome, required: node.isRequired, url: node.targetUrl, finishedAt };
 }
 
 /**
@@ -246,6 +253,7 @@ export function assess(pr: PullRequestSnapshot, since: string, self: string): As
     feedback,
     unresolvedThreads: unresolved.length,
     awaitedBots: [...new Set([...requested, ...reviewedBefore])],
+    requestedBots: requested,
     truncated,
   };
 }
@@ -279,6 +287,18 @@ export function decide(a: Assessment, checksOnly: boolean, clock: Clock): Status
 
 /** Whether every check has finished, so the bot settle window can start. */
 export const checksSettled = (a: Assessment) => a.checks.every((c) => c.outcome !== "pending");
+
+/**
+ * When the last check finished, so the settle window counts from GitHub's clock, not from when this
+ * waiter started. A waiter started after a PR settled would otherwise wait the whole window again.
+ */
+export function checksFinishedAt(checks: Check[]): number | null {
+  const times = checks.flatMap((c) => (c.finishedAt ? [Date.parse(c.finishedAt)] : []));
+  return times.length > 0 ? Math.max(...times) : null;
+}
+
+/** When the bot settle window starts, or null to start it now: a requested bot is surely still coming. */
+export const settleStart = (a: Assessment) => (a.requestedBots.length === 0 ? checksFinishedAt(a.checks) : null);
 
 interface Options {
   pr: string;
@@ -414,7 +434,7 @@ async function main() {
       }
 
       last = assess(snapshot, since, self);
-      settledSince = checksSettled(last) ? (settledSince ?? now) : null;
+      settledSince = checksSettled(last) ? (settledSince ?? settleStart(last) ?? now) : null;
       const status = decide(last, options.checksOnly, {
         noChecksGraceOver: now - started >= NO_CHECKS_GRACE_MS,
         settleOver: settledSince !== null && now - settledSince >= options.settleMs,

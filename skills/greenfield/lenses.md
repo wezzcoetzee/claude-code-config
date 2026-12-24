@@ -2,7 +2,7 @@
 
 The lenses the `greenfield` skill applies. Each asks the same question from a different side: if you built this part again today, knowing what the system has become, what would you choose? Every finding is a record in the format `SKILL.md` defines.
 
-Leave line-level defects to `bug-hunt` and line-level quality to `clean-code`. A greenfield record is about a decision: a boundary, a tool, a pipeline, a pattern repeated across the codebase.
+Leave line-level defects to `bug-hunt`, and leave out line-level quality. A greenfield record is about a decision: a boundary, a tool, a pipeline, a pattern repeated across the codebase.
 
 ## Architecture
 

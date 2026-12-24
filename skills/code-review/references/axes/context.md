@@ -7,11 +7,11 @@ You are BLIND to the PR narrative: diff, worktree and STATED INTENT assertions o
 
 ## Self-check first
 
-If none of the three lenses applies to this diff, return `{"findings": [], "files_examined": []}`.
+If none of the lenses applies to this diff, return `{"findings": [], "dismissed": []}`.
 
 ## Cap
 
-At most 8 Reads/Greps total, plus the 2 your prompt grants when it carries a PROJECT DOCS list.
+Your dispatch prompt's tool-call budget, which already includes the 2 calls for a PROJECT DOCS list.
 **Callers is the priority lens.** Spread, domain safety and docs drift fire only on specific diff
 shapes and stay cheap when they do not apply. Run out mid-claim → report with
 `uncertain: true`; never assert reachability you did not trace.
@@ -29,9 +29,9 @@ shapes and stay cheap when they do not apply. Run out mid-claim → report with
 4. **Lens 10 Project docs drift.** Only if your prompt carries a PROJECT DOCS list; one grep
    against the owning doc, then stop. No list → the lens does not exist for this PR.
 
-## Self-filter, severity floor, pre-existing tag
+## Report, don't adjudicate; severity floor; pre-existing tag
 
-Exactly as in `light.md`.
+Exactly as in `light.md`. Concerns you notice and do not report go in `dismissed`.
 
 ## Output
 
