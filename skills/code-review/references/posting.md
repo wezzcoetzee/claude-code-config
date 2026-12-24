@@ -85,7 +85,7 @@ lede opens with that.
 | section | holds | cap |
 |---|---|---|
 | `### Checked` | work beyond reading the diff: callers traced, configs cross-referenced, a stated-intent claim confirmed | 1 to 2 bullets, ≤20 words |
-| `### Couldn't verify` | `unverified` findings, one line each, **each naming the fact that would settle it** | ≤35 words each |
+| `### Couldn't verify` | `unverified` findings, one line each, **each naming the fact that would settle it** (the finding's `settle_by` when the skeptic set one) | ≤35 words each |
 | `### Discussion` | engagement with existing threads. Lead with `Agree with` / `Context for` / `Disagree with` @who (topic), then reason and `file:line`. All bare agrees collapse into ONE line naming reviewers and topics | ≤40 words each |
 | `### Pre-existing` | pre-existing findings that would not anchor to a `+` line, with `file:line`; "predates this PR, does not block" | 1 line each |
 | `### Notes` | findings that would not snap to a `+` line; `{K} further nits not posted (cap {nit_cap})` when the cap dropped any | 1 to 2 lines each |
@@ -155,8 +155,16 @@ If `count ≥ 1`, a review by you already exists at this head. **Do NOT POST.** 
 Match on the marker, not on the actor alone: replying to a thread makes GitHub record an
 empty `COMMENTED` review by you at the current head, and counting those skips every second round.
 
-Also confirm `gh pr view {number} --repo {owner}/{repo} --json state` is `OPEN`; otherwise return
-`skipped: closed-or-merged`.
+Then re-read the PR's state and head in the same call:
+
+```bash
+gh pr view {number} --repo {owner}/{repo} --json state,headRefOid -q '.state + " " + .headRefOid'
+```
+
+- State is not `OPEN` → return `skipped: closed-or-merged`.
+- `headRefOid` is not `{head_sha}` → return `skipped: head-moved`. The author pushed while the
+  review ran, so every finding describes a commit that is no longer the PR. Do not re-anchor,
+  re-point `commit_id`, or post anyway; the next run reviews the new head.
 
 ## 6. Post it — ONE bash invocation
 

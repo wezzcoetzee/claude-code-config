@@ -10,11 +10,11 @@ stage may clear it against a body authorisation.
 ## Self-check first
 
 If the diff touches none of migration / auth / async surfaces and changes no exported symbol,
-return `{"findings": [], "files_examined": []}`.
+return `{"findings": [], "dismissed": []}`.
 
 ## Cap
 
-At most 15 Reads/Greps total, plus the 2 your prompt grants when it carries a PROJECT DOCS list.
+Your dispatch prompt's tool-call budget, which already includes the 2 calls for a PROJECT DOCS list.
 
 ## Detect which domains apply (multiple allowed)
 
@@ -61,9 +61,9 @@ Only if your prompt carries a PROJECT DOCS list. Apply `light.md` Lens 10 verbat
 against the doc that owns the change, `blue` unless the stale doc would actively mislead. A
 migration in this diff makes `docs/generated/db-schema.md` the first doc to check.
 
-## Self-filter, severity floor, pre-existing tag
+## Report, don't adjudicate; severity floor; pre-existing tag
 
-Exactly as in `light.md`. `verify_by: inspection` is appropriate for a dropped auth check, a
+Exactly as in `light.md`. Concerns you notice and do not report go in `dismissed`. `verify_by: inspection` is appropriate for a dropped auth check, a
 logged secret, or a destructive statement; everything that depends on a caller or a value is
 `reachability`.
 

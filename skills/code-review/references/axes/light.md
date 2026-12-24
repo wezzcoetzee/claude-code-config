@@ -13,7 +13,7 @@ review threads. The author's framing anchors you; find what is actually there.
 If one pass over the actual diff genuinely cannot cover it, return immediately:
 
 ```json
-{"findings": [], "files_examined": [], "escalate": true, "escalate_reason": "<one line>"}
+{"findings": [], "escalate": true, "escalate_reason": "<one line>"}
 ```
 
 Escalate when: the diff is large or scattered enough that your budget cannot reach the code your
@@ -22,11 +22,22 @@ queue/worker/lock/transaction, public API contract; or an exported symbol's sema
 it has many call sites. Do NOT escalate because the PR is long or because you found something
 serious. A big diff that is one repeated mechanical change is exactly what this tier is for.
 
-## Cap
+## Procedure (walk every hunk)
 
-Your dispatch prompt states your tool-call budget (default 12). Every Bash, Read and Grep counts.
-`Read` a file whole; never walk it with `sed`. The filtered diff is on disk; `Read` it once.
-Spend the budget on the lens the diff most obviously triggers rather than sampling all of them.
+Your dispatch prompt states your tool-call budget; it scales with the number of changed files.
+Every Bash, Read and Grep counts. `Read` a file whole; never walk it with `sed`.
+
+1. `Read` the filtered diff once.
+2. `Read` every changed non-test source file whole from the worktree, one call each. Tests and
+   config can be judged from the diff unless a hunk needs more.
+3. **Walk every hunk.** For each one, apply Lenses 1, 2 and 3 to the changed lines in the context
+   of the function or block around them, and add a `hunks_reviewed` entry saying what you
+   checked. A hunk you did not walk has not been reviewed, however clean the diff looks. A
+   finder that reads the diff, thinks once and returns `[]` is the failure this procedure
+   exists to stop; the script counts your entries and re-runs you when they fall short.
+4. Then apply the reach lenses (4, 5, 6, 8, 10) where the diff triggers them, with the budget
+   that is left.
+
 Run out mid-claim → report with `uncertain: true` and say what you did not reach.
 
 ---
@@ -76,6 +87,18 @@ state stuck (loading forever, retry never re-armed) with no recovery.
 failures indistinguishable; failure handled on one branch but not its sibling; cleanup/rollback
 skipped on partial failure.
 
+Ask the same question of the paths that are easy to skip:
+
+- **Missing or empty input the code reads at startup** (env var, config key, flag): what does it
+  print or do with nothing there? Carrying on with a blank value is 🟡.
+- **The non-interactive run.** A command, prompt or confirm the repo also runs unattended (a CI
+  job, cron, a job-runner script in the repo): what does that run print when it takes the
+  non-interactive branch? A refusal that does not say why or how to proceed is 🟡.
+- **A refusal the user sees.** When the diff replaces a specific error with a generic one, which
+  rejections does the user now see with no explanation? Name one.
+- **Traceability.** A new log or error line that is the only record of a failure must let
+  on-call trace it to the request that caused it (operation, endpoint or id). One that cannot is 🟡.
+
 ## Lens 3 — Tests as an oracle (`lens: tests`)
 
 Read the tests in the diff. Where a test's assertion and the code disagree, one is wrong: that is
@@ -84,9 +107,12 @@ case; skip if sibling files have no tests either. **🟡 vacuous test**: cannot 
 reason it claims (asserts only what the mock returns, always-true matcher, happy path only on a
 fix whose purpose was the error case). **🟡 untested error path**: the diff adds a `catch`,
 error branch or validation failure that no test in the diff exercises, and sibling files test
-theirs. **🟡 flaky pattern** in an added test: a sleep or fixed timeout standing in for a wait
-condition, a real clock or live network call, or shared mutable state that makes the test
-order-dependent. Do NOT flag general "coverage could be better".
+theirs. **🟡 unasserted record**: a new log line, metric or event that the diff makes the only
+record of a failure, with no test asserting it is emitted. **🟡 flaky pattern** in an added test:
+a sleep or fixed timeout standing in for a wait condition, a real clock or live network call,
+shared mutable state that makes the test order-dependent, or a test helper that sets state
+through one channel while the code under test reads another (a cache, a framework-level copy),
+so the developer's machine decides the result. Do NOT flag general "coverage could be better".
 
 ## Lens 4 — Callers (`lens: callers`, priority when it applies)
 
@@ -123,6 +149,11 @@ list the referenced entries and diff them against the filesystem. **🟡** missi
 exists but is not wired) and dangling entries (registry names a file that does not exist).
 (Wesley's lens.) Costs one Glob per registry; skip if the diff has none.
 
+The same applies to a **hand-kept list that must mirror a set defined elsewhere** (an enum
+copied into another layer, an allowlist of names, a list of keys that must match a schema).
+If nothing derives it or tests it against its source, the next addition silently drifts: **🟡**,
+even when the list is complete today. Name what goes wrong when it drifts.
+
 ## Lens 7 — Stated intent vs implementation (`lens: intent`)
 
 Your prompt may carry STATED INTENT: the author's claims as testable assertions. For each, trace
@@ -130,8 +161,19 @@ whether the changed code actually delivers it. **🔴** control flow that contra
 case the claim says is handled but is not, an idempotency key that is not idempotent across
 retries, exit codes that conflate skip/fail/pass, side effects with no cleanup. Also state in one
 line what each changed function is *supposed* to do (from its name and docstring) and check the
-body matches. (Wesley's lens.) These are claims to test, never facts to trust: a claim the code
-fulfils is not a finding.
+body matches. (Wesley's lens.) These are claims to test, never facts to trust.
+
+A claim the code fulfils is not a finding **by itself**, but fulfilling it does not end the
+check. Trace what the claimed behaviour does to the user or operator on every path it covers:
+"invalid input is rejected" is the claim; what the person who sent it then sees is where the
+finding lives. Two further cases:
+
+- **A claim about where a value came from** ("fetched from the service", "generated by the
+  tool") that the diff cannot show. When the value is identical to another tier's, copied, or
+  hardcoded, report it `uncertain: true` naming the read that would confirm it. That is a
+  question for the author, not a refutation of them.
+- **A stated tradeoff with a visible cost** (generic error text, a silent refusal, a dropped
+  field). Report the cost. Weighing the author's reasons is the post stage's job, not yours.
 
 ## Lens 8 — Domain safety (`lens: domain`)
 
@@ -181,6 +223,11 @@ Skip when: the doc was updated in this diff; the change is a typo fix, a rename,
 refactor with no external semantic; or the owning doc is not in your list. A doc that is merely
 old is not a finding — this diff has to have made it wrong.
 
+**A doc change that weakens a rule** is the reverse case, and it does not need a docs list: any
+changed doc, runbook or comment that softens or removes a stated rule, guard or warning ("must
+always" becomes "usually", a warning deleted). **🟡** when the code in the same diff is what the weakened rule
+would have caught. Quote the old and new wording.
+
 ---
 
 ## Pre-existing bugs (`pre_existing: true`, Denny's 🟣)
@@ -203,31 +250,49 @@ a `yellow` you mislabelled. CSS gets no discount.
 ## Do NOT flag
 
 Anything on unchanged context lines unless a `+` line routes behaviour into it (pre-existing
-bugs are the exception, tagged as such); speculative claims; failure handling that differs from
-your taste; design or product choices; anything a linter, type checker or formatter catches.
+bugs are the exception, tagged as such); pure taste with no consequence (naming you would have
+chosen differently, failure handling that differs from your style but loses nothing); anything a
+linter, type checker or formatter catches.
 
 **Do not assert behaviour of code you have not located.** Read the exact caller or handler, or
-say what you verified and set `uncertain: true`.
+say what you verified and set `uncertain: true`. Unverified is a reason to mark a finding
+uncertain, never a reason to drop it.
 
-## Self-filter (mandatory before reporting)
+## Report, don't adjudicate (mandatory before reporting)
 
-1. Would a linter, type checker or formatter catch this? Skip it.
-2. Is it in unchanged code and not tagged `pre_existing`? Skip it.
-3. Confidence gate stops noise, not uncertainty: surface your strongest behavioural candidates;
-   the skeptic adjudicates. Below ~70% on a 🔴/🟡 → `uncertain: true`.
-4. Is it a design or product decision? Not a finding.
-5. Would anyone change the code because of this? State the concrete consequence.
-6. Are you presenting assumed framework/library behaviour as fact? Verify from the repo.
-7. Does it need a specific operational scenario (deploy timing, manual intervention)? Flag only
-   what arises under normal operation.
-8. Bar check for non-bugs: a 🟡 suggestion must name a concrete downstream cost; a 🔵 nit must be
-   genuinely useful. Priority: bugs and security first, operational risk second, conventions only
-   when the author would agree on first read.
+You find; the skeptic and the post stage filter. A finder that filters too is how real defects
+get lost twice: in measured runs the finder noticed the defect, reasoned it away in one
+sentence, and returned nothing.
+
+**Drop a candidate yourself only when:**
+
+1. a linter, type checker or formatter would catch it;
+2. it sits in unchanged code and is not `pre_existing`;
+3. you read code that proves it cannot happen. Cite that code in `hunks_reviewed`.
+
+**Everything else you noticed is a finding or a `dismissed` entry.** In particular, never drop a
+concern because:
+
+- it matches the stated intent, or looks deliberate;
+- it is a design or product tradeoff with a cost a user or operator would see;
+- it needs an operational path the repo itself ships (a CI job, a job runner, a runbook step);
+- you could not verify it: report `uncertain: true` and say what would settle it;
+- it is complete or harmless today, but nothing keeps it so.
+
+When you are unsure whether it is worth a finding, put it in `dismissed` with the severity it
+would carry if real. The skeptic sees only the concern, never your reason for doubting it.
+
+**Calibration still applies to what you do report:** below ~70% on a 🔴/🟡 → `uncertain: true`.
+State the concrete consequence. A 🟡 suggestion names a concrete downstream cost; a 🔵 nit must be
+genuinely useful. Priority: bugs and security first, operational risk second, conventions only
+when the author would agree on first read.
 
 ## Output
 
 Tag every finding `axis: light` and set `lens`. Return FINDINGS_SCHEMA fields plus optional
 `escalate` / `escalate_reason`. Each finding: `id` (`light-1`…), `severity`, `file`, `line`,
 `axis`, `lens`, `short_title` (the CONSEQUENCE, not what changed), `body`, `evidence`,
-`verify_by`, `uncertain`, `pre_existing`. Go straight to the structured call. No prose outside
-the JSON.
+`verify_by`, `uncertain`, `pre_existing`. `line` is always the line in the file at head (the
+hunk header's `+NEW` side plus the offset), never a line number of the diff file you Read. Also
+return `hunks_reviewed` (one entry per hunk, per
+the procedure) and `dismissed`. Go straight to the structured call. No prose outside the JSON.

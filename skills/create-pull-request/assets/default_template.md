@@ -14,6 +14,10 @@
 
 Closes #
 
+## Merge risk: <Low|Medium|High> (<score>/10)
+
+<!-- Two or three sentences: what kind of change, what's most likely to go wrong and what happens then, how it rolls back. Add an Area | Risk | Why table when more than one area carries risk. See "Score the merge risk" in SKILL.md. -->
+
 ## Breaking Changes
 
 - [ ] This PR introduces breaking changes

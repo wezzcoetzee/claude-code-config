@@ -6,164 +6,80 @@ model: sonnet
 
 # Create Pull Request
 
-Open a well-formed GitHub PR that matches the repository's conventions and links its issues correctly.
+Open a GitHub PR that follows the repo's conventions and that a reviewer can understand without the conversation behind it.
 
-## When to use
+## 1. Gather context
 
-The user has committed work on a branch and wants to open it for review, or asks anything like "create a PR", "open a pull request", "raise a PR for this". If work isn't committed yet, commit it first (only when the user wants that) before continuing.
-
-## Workflow
-
-### 1. Gather context
-
-Under T3 Code the PR-linking tools are deferred. If `link_pull_request` appears in the deferred tool list, load it and `list_thread_pull_requests` with one `ToolSearch` call before anything else, using the exact names from that list (they carry a harness prefix):
+Under T3 Code the linking tools are deferred. If `link_pull_request` is in the deferred tool list, load both once per session with a single `ToolSearch`, using the exact names from that list:
 
 ```
 select:mcp__t3-code__link_pull_request,mcp__t3-code__list_thread_pull_requests
 ```
 
-Do this once per session. A loaded schema stays loaded, so never search for either tool again. Outside T3 neither tool exists; skip this and the linking in step 8.
-
-Run these to understand the state of the branch:
+Commit any uncommitted work that belongs to the change, then rebase onto the latest base branch. Skip the rebase on a stack, or when other people have commits on the branch.
 
 ```bash
 gh pr view --json url,state,isDraft 2>/dev/null
-git branch --show-current
-git log --oneline origin/HEAD..HEAD 2>/dev/null || git log --oneline -10
-git diff --stat origin/HEAD...HEAD 2>/dev/null || git diff --stat
+gh stack view --json 2>/dev/null
+git fetch origin && git log --oneline origin/HEAD..HEAD
+git diff origin/HEAD...HEAD
+gh pr list --state all --limit 10
 ```
 
-If a PR already exists for this branch, stop and tell the user — update it rather than opening a duplicate.
+- **An open PR already exists for the branch:** update it instead of opening a duplicate, and tell the user.
+- **`gh stack view` exits 0:** the branch is in a stack. Read [`references/stacked-prs.md`](references/stacked-prs.md) now, write one PR per layer that lacks one, and diff each layer against the layer below. Stop only if every layer has a PR.
 
-Read the actual diff (`git diff origin/HEAD...HEAD`) so the PR description reflects what truly changed — not a guess. The diff tells you *what* changed; the user's original prompt tells you *why it mattered*. You need both.
+The diff says what changed; the user's original request says why it mattered. The description needs both.
 
-### 2. Find the PR template
+## 2. Update the docs
 
-Look for the repository's template, checking these paths in order (GitHub recognizes all of them, case-insensitively):
+Fix whatever the diff made stale, in this PR: files the repo's own instructions name, READMEs, `CLAUDE.md`/`AGENTS.md`, `docs/`, ADRs, and generated files (run their build script). Grep the docs for names you renamed or removed. Don't scaffold missing docs or sweep unrelated ones. If a doc needs a decision that isn't yours, say so in the PR.
 
-- `.github/PULL_REQUEST_TEMPLATE.md`
-- `.github/pull_request_template.md`
-- `PULL_REQUEST_TEMPLATE.md`
-- `docs/PULL_REQUEST_TEMPLATE.md`
-- `.github/PULL_REQUEST_TEMPLATE/` (a directory of multiple templates — if present, pick the most relevant or ask the user)
+## 3. Write the body
 
-```bash
-ls .github/PULL_REQUEST_TEMPLATE.md .github/pull_request_template.md PULL_REQUEST_TEMPLATE.md docs/PULL_REQUEST_TEMPLATE.md 2>/dev/null
+Use the repo's PR template verbatim if it has one (`.github/`, the root or `docs/`, any casing, or a `PULL_REQUEST_TEMPLATE/` directory). Otherwise use [`assets/default_template.md`](assets/default_template.md).
+
+- Open with the problem in plain words, then briefly how it is solved. Never lead with an inventory of what was deleted and renamed.
+- Claim only what the diff or a run you saw supports. Leave a testing box unticked if you didn't see that test run.
+- Link issues with one closing keyword each: `Closes #1` and `Closes #2` on separate lines. `Closes #1, #2` closes only the first. Check the branch name for an issue number.
+- Close with a short line naming the model and harness.
+
+> ❌ Removed implicit workspace carry-over from every "new thread" entry point. Deleted `buildContextualThreadOptions` and `startNewThreadInProjectFromContext`.
+>
+> ✅ Starting a new thread from an existing worktree silently ignored your "new worktree" default and reused the current one. Now new threads always use your configured defaults, and only inherit the project.
+
+### Score the merge risk
+
+Every PR gets this section, in the template's risk section if it has one, otherwise straight after the description. Keep the heading format so people and bots can find it:
+
+```markdown
+## Merge risk: Low (3/10)
+
+Infrastructure only, no application code. The one change that can stop a running service, the consumer's secret prefix, fails the deploy rather than the pods if something is wrong. Rollback is a revert.
+
+| Area | Risk | Why |
+|---|---|---|
+| Consumer secrets | Medium | Terraform runs before the ArgoCD sync, so a missing parameter fails the deploy and leaves the running pods alone. |
+| WAF `URL_DECODE` | Low | Changes only how percent-encoded paths match, and legitimate clients don't encode path letters. |
 ```
 
-If a template exists, use it verbatim as the structure and fill in its sections from the diff. The repo's own template always wins over the default — it encodes that team's conventions.
+The paragraph says what kind of change it is, what is most likely to go wrong and what happens then, and how it rolls back. Table rows are areas a reviewer would reason about separately, named by behaviour, riskiest first, each giving the mechanism. Drop the table when there is only one area.
 
-If none exists, use the default template in `assets/default_template.md`.
+Weigh blast radius, reversibility, whether a mistake fails loudly or silently, and whether you saw the risky path exercised. Say when it is unproven.
 
-### 3. Fill out the template
+| Score | Band | Typical change |
+|---|---|---|
+| 1-2 | Low | Docs, copy, comments, tests, dev tooling |
+| 3 | Low | Contained code change, tested, reverts cleanly |
+| 4-6 | Medium | Shared code paths, config or infra, auth, a silent failure, thin proof, any breaking change |
+| 7-8 | High | Schema or data migrations, customer messages or payments, permissions, hard to revert |
+| 9-10 | High | Irreversible or production-wide: destructive migration, breaking public API, security boundary |
 
-Populate the template honestly from the diff and commits:
+### Diagrams
 
-- Check the boxes that apply (PR type, testing done). Don't check testing boxes for tests you can't confirm ran — leave them unchecked or note what's still needed.
-- Only claim things the diff supports. An empty section is better than an invented one.
-- Leave the screenshots section to step 7.
+Default to none. Add a Mermaid diagram only when it answers a question prose struggles with: a path across several components, a state machine, a fan-out, an architecture change where what moved is the point.
 
-Open the description with a plain statement of the problem, drawn from the user's original prompt, then briefly explain the solution. Never lead with an inventory of what you deleted and renamed — that's the part a reviewer can read from the diff.
-
-BAD
-> ❌ Removed implicit workspace carry-over from every "new thread" entry point (cmd+n, sidebar v1/v2 buttons, command palette). New threads inherit only the project from context. Deleted `buildContextualThreadOptions`, `startNewThreadInProjectFromContext`, and the v1 sidebar's seed-context machinery.
-
-GOOD
-> ✅ Starting a new thread from an existing worktree silently ignored your "new worktree" default and reused the current one. Now new threads always take branch, worktree, and env mode from your configured defaults, and only inherit the project.
-
-Close the body with a short line naming the model and harness that made the change.
-
-### 4. Link issues so merging closes them
-
-If the branch came from a GitHub issue, or the user mentions an issue number, wire up closing keywords so the issue auto-closes when the PR merges. Use GitHub's closing keywords, one issue per keyword:
-
-```
-Closes #123
-Closes #456
-```
-
-To detect the issue, check the branch name (e.g. `feature/123-add-auth`, `fix/issue-456`) and ask the user if ambiguous. Put the `Closes #N` lines in the PR body (the default template has a `Closes #` line under Description for this). For multiple issues, use a separate `Closes #N` for each — `Closes #1, #2` does **not** close both.
-
-### 5. Check the documentation still matches
-
-Run this step on every PR. A PR that changes behaviour but leaves the docs describing the old behaviour ships a bug for the next reader. Before opening it, check the docs the diff invalidates and update them in the same PR.
-
-Start from the repo's own instructions (`CLAUDE.md`, `AGENTS.md`, `CONTRIBUTING.md`) — they usually name the files that must move with a change, and those win over this list. Then look for anything the diff touches:
-
-- `README.md` — commands, install steps, tables of features/plugins/packages, project layout
-- `CLAUDE.md` / `AGENTS.md` — architecture, scripts, conventions you changed
-- Harness documentation (`CLAUDE.md`, `CONTEXT.md`, `docs/ARCHITECTURE.md` and the other strategic docs, ADRs) — only if the repo already has these files. Run the `harness-documentation` skill to update the existing ones against the diff, and leave any missing ones uncreated: scaffolding a doc tree is a separate change. If the skill isn't installed, update the existing files by hand.
-- `docs/` and any per-package or per-plugin README
-- Generated or manifest files that must be rebuilt (run the repo's build/codegen script rather than hand-editing them)
-- Doc comments and examples next to the code you changed
-
-A quick way to find stale references to something you renamed or removed:
-
-```bash
-git diff origin/HEAD...HEAD --stat
-grep -rn "<old name or command>" --include="*.md" .
-```
-
-Update what's genuinely stale, and nothing else — an unrelated docs sweep makes the PR harder to review. If a doc needs a change you shouldn't make here (a decision for the user, or a big rewrite), say so in the PR body and tell the user rather than leaving it silently wrong.
-
-If the diff now includes docs, check the **Documentation** box in the PR type section.
-
-### 6. Add a mermaid diagram only when it earns its place
-
-**Default to no diagram.** Most PRs don't need one, and a diagram that restates the prose next to it makes the description longer without making it clearer.
-
-Add one only when the change has structure that prose genuinely struggles with:
-
-- A request or data path crossing several components
-- A state machine, or a lifecycle with non-obvious transitions
-- A control-flow or architecture change where *what moved* is the point
-- A fan-out / fan-in where the branching is the thing being reviewed
-
-Skip it when:
-
-- The diff is one file, or purely textual — docs, copy, config, a version bump
-- The change is a straight line (A then B then C) — a sentence is shorter and clearer
-- You already explained the same relationship in prose. Pick one, not both.
-- The nodes would just be the names of the files you touched
-
-If you can't name the question the diagram answers, don't include it.
-
-#### Always quote node labels
-
-**`A["label"]`, never `A[label]`.** This is not style — an unquoted label containing `@` is a hard parse error on GitHub:
-
-```
-Parse error on line 2:
-...pnpm.overrides] --> B[brace-expansion@1
------------------------^
-Expecting 'AMP', 'COLON', 'PIPE', ..., got 'LINK_ID'
-```
-
-Mermaid 11 gave `@` grammar meaning (edge IDs, and `A@{shape: ...}` metadata), so in an unquoted label it lexes as `LINK_ID` instead of text. GitHub renders with mermaid 11; mermaid 10 accepted it, which is why this can pass a local check against an older version and still fail on the PR.
-
-It bites the labels you most want in a dependency or package diagram — `pkg@1`, `@scope/pkg`, `a@b.com` — and it fails identically in square, round, and edge-pipe labels. Quoting fixes all of them:
-
-| Breaks | Works |
-|---|---|
-| `A[brace-expansion@1]` | `A["brace-expansion@1"]` |
-| `A(@scope/pkg)` | `A("@scope/pkg")` |
-| `A -->\|pkg@1\| B` | `A -->\|"pkg@1"\| B` |
-
-Quoting every label costs nothing and removes the whole class, so do it unconditionally rather than scanning for `@`.
-
-Verified fine unquoted, for reference — don't contort labels to avoid these: `<br/>`, non-ASCII (`→`, `·`), and `^`.
-
-````
-```mermaid
-flowchart LR
-    A["Client"] --> B["New middleware"]
-    B --> C["Handler"]
-```
-````
-
-#### Validate before creating the PR
-
-A broken diagram is worse than none — GitHub shows a red "Unable to render rich display" box on a public PR, and only reports the error after it's already there. Parse it locally first. **Pin mermaid 11** to match GitHub; validating against 10 gives a false pass:
+Quote every node and edge label (`A["pkg@1"]`, `A -->|"pkg@1"| B`). GitHub renders with Mermaid 11, where an unquoted `@` is a parse error. Validate against 11 before opening the PR, since 10 gives a false pass:
 
 ```bash
 cd "$(mktemp -d)" && bun add mermaid@11 happy-dom >/dev/null 2>&1
@@ -171,62 +87,37 @@ cd "$(mktemp -d)" && bun add mermaid@11 happy-dom >/dev/null 2>&1
 bun -e 'import{Window}from"happy-dom";const w=new Window({url:"https://localhost"});Object.assign(globalThis,{window:w,document:w.document});const m=(await import("mermaid")).default;m.initialize({startOnLoad:false});await m.parse(await Bun.file("d.mmd").text());console.log("valid")'
 ```
 
-If it doesn't print `valid`, fix it or drop the diagram. Never ship an unvalidated diagram.
+If it doesn't print `valid`, fix the diagram or drop it.
 
-### 7. Attach screenshots when the change is visible
+## 4. Attach screenshots when the change is visible
 
-A reviewer can read a diff, but they can't see a layout change without running the branch. Attach screenshots only when every gate below passes, and check them in order:
+Attach them only when all three gates pass:
 
-1. **Visible.** The diff changes what someone sees in a browser or app UI: components, styles, page templates, on-screen copy, or a layout. The user asking for screenshots also passes this gate. Markdown, PR or issue templates, CLI output, emails, APIs, backend, tooling, config, tests, and refactors that leave the screen pixel-identical do not. When in doubt, ask: what would the screenshot show that the description doesn't?
-2. **Supported.** This `gh` can upload attachments (added in 2.99), and the repo is hosted where uploads work:
+1. **Visible.** The diff changes what someone sees in a browser or app UI, or the user asked for screenshots. Markdown, CLI output, emails, APIs, config and tests don't count.
+2. **Supported.** `gh pr create --help | grep -q -- '--attach'` succeeds (gh 2.99+), and `gh repo view --json url --jq .url` is on `github.com` or `*.ghe.com`.
+3. **Runnable.** The app starts locally on local or seeded data. Never capture from production, staging or a shared environment.
 
-   ```bash
-   gh pr create --help | grep -q -- '--attach' && echo supported
-   gh repo view --json url --jq .url
-   ```
+Then follow [`references/screenshots.md`](references/screenshots.md). If a gate fails or no image survives its checks, open the PR without them, delete the default template's screenshots section (in a repo's own template, write "No UI changes" when that is true), and tell the user which gate failed. Never hand-roll an upload through the API or a browser session.
 
-   The first command must print `supported`. The URL's host must be `github.com` or end in `.ghe.com`. Any other host, such as GitHub Enterprise Server, fails the gate.
-3. **Runnable.** You can start the app locally against local or seeded data. Production, staging and any shared environment are off limits for capture.
+## 5. Create the PR
 
-If a gate fails, or no image survives the checks in the reference, open the PR without screenshots. Pass no `--attach`, and say which gate failed in your reply to the user. For an old `gh`, tell them to upgrade it (`brew upgrade gh` on macOS) and that the PR can get images later. Never hand-roll an upload through the API or a browser session.
+Check the title, body and screenshots for secrets and private details first. On a stack, follow "Open the PRs" in [`references/stacked-prs.md`](references/stacked-prs.md) instead of the commands below; the rules on titles, drafts and linking still apply to every layer.
 
-When every gate passes, follow [`references/screenshots.md`](references/screenshots.md) to capture, check and reference the images. With no images, delete the screenshots section from the default template rather than leaving it empty. In a repo's own template, keep the section and write "No UI changes".
-
-### 8. Create the PR
-
-Before pushing, check the title, body, quotes and screenshots for secrets and private details (tokens, internal hostnames, personal data).
-
-Push the branch and create the PR with `gh`. Write the body to a temp file to preserve formatting:
+Match the repo's title convention, since the title usually becomes the squash commit. Name the outcome, not the mechanism: `perf(server): cut websocket frame size by 70% with compression`, not `perf(server): negotiate permessage-deflate on the websocket`.
 
 ```bash
-git push -u origin HEAD
+git push -u origin HEAD    # --force-with-lease if the rebase rewrote pushed commits
 gh pr create --title "<title>" --body-file /tmp/pr_body.md
 ```
 
-With screenshots from step 7, add one `--attach <file>` per image, using the same path the body references. If `gh pr create` exits non-zero, assume the PR may already exist and never rerun the create, because that opens a duplicate:
+Open a real PR, never a draft: review bots skip drafts. Add one `--attach <file>` per screenshot, using the same path the body references, then confirm `gh pr view <url> --json body --jq .body | grep -c /tmp/pr-shots` prints `0`.
 
-- If stdout has a PR URL, some uploads failed. Send the whole body again with every image, so all the local paths get rewritten: `gh pr edit <url> --body-file /tmp/pr_body.md --attach <file> ...`.
-- If stdout has no URL, run `gh pr list --head "$(git branch --show-current)" --json url` to find out whether the PR was created before you retry anything.
-- If it failed because the GraphQL rate limit is used up, confirm no PR exists with `gh api "repos/<owner>/<repo>/pulls?head=<owner>:<branch>"`, then open it through REST, which has its own limit: `gh api repos/<owner>/<repo>/pulls -f title=... -f head=<branch> -f base=<base> -F body=@/tmp/pr_body.md`. Screenshots cannot be attached this way; add them later with `gh pr edit`.
+If `gh pr create` fails, the PR may still exist, so never blindly rerun it:
 
-Then confirm no local path is left in the body: `gh pr view <url> --json body --jq .body | grep -c /tmp/pr-shots` should print `0`.
+- **stdout has a PR URL:** some uploads failed. Resend the whole body with every image: `gh pr edit <url> --body-file /tmp/pr_body.md --attach <file> ...`.
+- **No URL:** check `gh pr list --head "$(git branch --show-current)" --json url` before retrying.
+- **GraphQL rate limit used up:** REST has its own. Confirm no PR exists with `gh api "repos/<owner>/<repo>/pulls?head=<owner>:<branch>"`, then `gh api repos/<owner>/<repo>/pulls -f title=... -f head=<branch> -f base=<base> -F body=@/tmp/pr_body.md`. Add screenshots later with `gh pr edit`.
 
-Open a real PR, never a draft — review bots don't run on drafts.
+Under T3, call `link_pull_request` with the URL straight away and confirm it with `list_thread_pull_requests`. If linking fails, say so.
 
-Titles usually become the squashed commit message, so match the repo's convention (check recent PRs with `gh pr list --state all --limit 10` if unsure — e.g. Conventional Commits like `feat(auth): ...`). Within that convention, name the outcome rather than the mechanism:
-
-BAD
-> ❌ perf(server): negotiate permessage-deflate on the websocket
-
-GOOD
-> ✅ perf(server): cut websocket frame size by 70% with compression
-
-Under T3, call `link_pull_request` with the new URL straight away, then `list_thread_pull_requests` to confirm it is registered. Both schemas are already loaded from step 1. If linking fails, say so rather than claiming the PR is linked.
-
-After creation, show the user the PR URL. If they also asked you to watch it, continue with the `babysit-pr` skill.
-
-## Notes
-
-- If `gh` isn't authenticated (`gh auth status` fails), tell the user to run `gh auth login` rather than failing silently.
-- Never invent test results or check boxes for work not done — a reviewer trusts the checklist.
-- Match the existing repo conventions over personal preference: title style, label usage, base branch.
+Give the user the PR URL. If they also asked you to watch it, continue with the `babysit-pr` skill.

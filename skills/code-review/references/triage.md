@@ -76,8 +76,8 @@ containers when someone replies to a thread; counting one causes a false already
 From `===PR===`: `observed.state`, `observed.head_sha` = `headRefOid`, `observed.is_draft`,
 `observed.title`, `observed.author` = `author.login`, `observed.author_is_bot` = true when
 `author.is_bot` is true OR the login ends in `[bot]` OR starts with `app/` OR is one of
-`dependabot`, `renovate`, `github-actions`. `observed.additions` / `observed.deletions` as
-integers (omit if the fetch failed). `observed.labels` = label names.
+`dependabot`, `renovate`, `github-actions`. `observed.additions` /
+`observed.deletions` as integers (omit if the fetch failed). `observed.labels` = label names.
 
 `observed.token_owner` from `===TOKEN_OWNER===`.
 `observed.token_owner_review_sha` from `===TOKEN_OWNER_REVIEW_SHA===`, copied verbatim. **Do not
@@ -93,7 +93,9 @@ re-derive it.** The already-reviewed skip rides on this field alone.
 
 ## 4. Heavy triggers (always compute)
 
-Report every trigger that fires in `heavy_triggers`, judged by what the code IS. Only three route
+Report every trigger that fires in `heavy_triggers`, judged by what the code IS. Judge the
+non-test files only: a test that exercises auth middleware or a queue handler is not auth or queue
+code, and routing on it sends the review down the wrong path. Only three route
 anything (`migrations-schema`, `auth-session`, `queue-worker` skip the light pass and bring in the
 domain specialist); report the rest anyway.
 
@@ -122,6 +124,10 @@ From the title and body only, write 0 to 6 bullets in `stated_intent`, each a te
 about what the PR claims the code now does ("adds idempotent retry on POST /orders", "captures a
 full-page screenshot on test failure"). Phrase as claims to check, not summaries. Skip
 motivation, ticket links and process notes. Empty body or pure template → `[]`.
+
+Keep the author's strength. Never upgrade a hedge, an observation or a description into a
+guarantee: if the body says "staging returned the same response as before", the claim is that,
+not "the response is verified in every environment".
 
 ## 8. Description quality (facts, not a verdict)
 

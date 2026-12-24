@@ -5,7 +5,7 @@ export const meta = {
     { title: 'Triage', detail: 'facts only; the script decides skip / express / full', model: 'haiku' },
     { title: 'Setup', detail: 'worktree at head SHA, filtered diff cached to disk', model: 'haiku' },
     { title: 'Find', detail: 'solo light finder; two-axis fan-out on migrations, auth, queues' },
-    { title: 'Verify', detail: 'skeptic refutes each finding from code evidence' },
+    { title: 'Verify', detail: 'skeptic refutes each finding; a gate tries to settle open questions from the repo' },
     { title: 'Post', detail: 'reconcile against body and threads, compose, post, tear down' },
   ],
 }
@@ -82,7 +82,21 @@ const FINDINGS_SCHEMA = {
         used_live_data: { type: 'boolean' },
       },
     } },
-    files_examined: { type: 'array', items: { type: 'string' } },
+    // One entry per diff hunk the finder walked. The script counts these against the
+    // diff's hunks and re-runs a finder that fell short, so an empty `findings` is only
+    // trusted when the finder can show what it looked at. `hunks` lets one entry stand for
+    // a run of identical mechanical hunks.
+    hunks_reviewed: { type: 'array', items: {
+      type: 'object', required: ['file', 'checked'],
+      properties: { file: { type: 'string' }, line: { type: 'integer' }, hunks: { type: 'integer' }, checked: { type: 'string' } },
+    } },
+    // Concerns the finder noticed and chose not to report. They go to the skeptic as
+    // uncertain candidates with no reasoning attached, so the finder's framing (usually
+    // "the PR says this is intended") cannot talk the skeptic out of them too.
+    dismissed: { type: 'array', items: {
+      type: 'object', required: ['file', 'concern'],
+      properties: { file: { type: 'string' }, line: { type: 'integer' }, severity: { enum: ['red', 'yellow', 'blue'] }, concern: { type: 'string' } },
+    } },
   },
 }
 
@@ -102,9 +116,27 @@ const VERDICTS_SCHEMA = {
     refuted_ids: { type: 'array', items: { type: 'string' } },
     confirmed_ids: { type: 'array', items: { type: 'string' } },
     mechanism_ids: { type: 'array', items: { type: 'string' } },
+    // Neither refuted nor confirmed from the repo: the fact that would decide it lives
+    // outside (a registry, a deploy setting, another repo). Posted under Couldn't verify.
+    unsettled: { type: 'array', items: { type: 'object', required: ['id', 'settle_by'], properties: { id: { type: 'string' }, settle_by: { type: 'string' } } } },
     notes: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, reason: { type: 'string' } } } },
     corrected_evidence: { type: 'array', items: { type: 'object', properties: { id: { type: 'string' }, evidence: { type: 'string' } } } },
   },
+}
+
+// Self-answer gate. The answerer never sees the resolve bar or that a refuter follows
+// (both live only in this script), so it has no reason to inflate `confidence`.
+const GATE_ANSWER_SCHEMA = {
+  type: 'object', required: ['answered', 'citations', 'confidence'],
+  properties: {
+    answered: { type: 'boolean' }, holds: { type: 'boolean' }, answer: { type: 'string' },
+    citations: { type: 'array', items: { type: 'string' } }, confidence: { type: 'integer' },
+  },
+}
+
+const GATE_REFUTE_SCHEMA = {
+  type: 'object', required: ['refuted'],
+  properties: { refuted: { type: 'boolean' }, evidence: { type: 'string' } },
 }
 
 const CONTEXT_SCHEMA = {
@@ -192,6 +224,8 @@ const WORKTREE_SCHEMA = {
     diff_path: { type: 'string' },              // filtered diff on disk, read by finders
     filtered_lines: { type: 'integer' }, raw_lines: { type: 'integer' },
     filtered_out: { type: 'array', items: { type: 'string' } },   // paths the noise filter dropped
+    hunk_count: { type: 'integer' },                              // `@@` hunks in the filtered diff
+    diff_files: { type: 'array', items: { type: 'string' } },     // non-deleted files in the filtered diff
     error: { type: 'string' },
   },
 }
@@ -270,9 +304,10 @@ const RISKY_PATH = /(^|\/)(migrations?|auth[^/]*|permissions?|security|terraform
 const PROTO_TITLE = /^\s*\[proto\]/i
 const STOP_LABEL = /^(do[- ]?not[- ]?merge|wip|hold|blocked)$/i
 
-function computeSkip(t, policy, force) {
+function computeSkip(t, policy, force, replay) {
   const o = t.observed || {}
-  if (/^(CLOSED|MERGED|LOCKED)$/i.test(o.state || '')) return 'skipped: closed-or-merged'
+  // A frozen replay reviews a pinned commit on purpose, and its PR is usually merged by then.
+  if (!replay && /^(CLOSED|MERGED|LOCKED)$/i.test(o.state || '')) return 'skipped: closed-or-merged'
   if (PROTO_TITLE.test(o.title || '')) return 'skipped: prototype'
   if (o.is_draft && !policy.review_drafts) return 'skipped: draft'
   if (o.author_is_bot) return 'skipped: bot-author'
@@ -307,48 +342,108 @@ function describeGaps(t) {
 // Find → consolidate → Verify (shared by solo and fan-out paths)
 // ═════════════════════════════════════════════════════════════════════════════
 
+// Axes that own the diff walk every hunk and account for it in `hunks_reviewed`. The
+// reach axes (context, domain-safety) follow callers and siblings instead.
+const WALKERS = new Set(['light', 'diff-review'])
+const WALK_FLOOR = 0.8
+
 const finderPrompt = (plan, ref) =>
   `Read ${REF}/axes/${ref}.md. Work in ${plan.workdir} — cd there first. Your tool-call budget is ${plan.toolBudget}. ${plan.diffScope}${plan.fileScope}
 The filtered PR diff is already on disk at ${plan.diffPath} — Read it (once) instead of running git diff for the whole PR; use scoped \`git diff\` only for a file you need with more context. If the repo root has a CLAUDE.md or CONTRIBUTING.md, read it first (free, does not count toward your budget) and treat its rules as loaded repo conventions.${plan.mustCheck.length ? `\nREPO MUST-CHECK RULES (from REVIEW.md, treat as invariants to verify): ${JSON.stringify(plan.mustCheck)}` : ''}${plan.docsTree.length ? `\nPROJECT DOCS present at head — apply Lens 10 (docs drift) against exactly these paths, and no others: ${JSON.stringify(plan.docsTree)}. Your budget above already carries 2 calls for it.` : ''}${plan.statedIntent.length ? `\nSTATED INTENT — the author's claims, as assertions to TEST against the code, not facts to trust: ${JSON.stringify(plan.statedIntent)}` : '\nSTATED INTENT: none extracted (PR body was empty or non-specific); skip the intent lens.'}
-Return FINDINGS_SCHEMA. Every red/yellow finding MUST set \`evidence\`: quote the exact changed line(s) and state the concrete failure they cause — red/yellow findings without evidence are auto-downgraded one severity. Set \`verify_by\` on every finding (\`reachability\` by default; \`inspection\` only when the changed lines are wrong on their own with no caller involved). Set \`pre_existing: true\` on a real bug that lives in code the diff touches or depends on but that this PR did not introduce. Set \`lens\` to the lens that produced each finding. Return \`files_examined\`: the changed files you actually read (report honestly; gaps are disclosed, never penalised). If nothing applies, return {"findings": [], "files_examined": []}. Apply the self-filter your axis file mandates before reporting.`
+Return FINDINGS_SCHEMA. Every red/yellow finding MUST set \`evidence\`: quote the exact changed line(s) and state the concrete failure they cause — red/yellow findings without evidence are auto-downgraded one severity. Set \`verify_by\` on every finding (\`reachability\` by default; \`inspection\` only when the changed lines are wrong on their own with no caller involved). Set \`pre_existing: true\` on a real bug that lives in code the diff touches or depends on but that this PR did not introduce. Set \`lens\` to the lens that produced each finding. Every \`line\` (findings, hunks_reviewed, dismissed) is the line number in the file at head, counted from the \`+NEW\` side of the hunk header; never a line number of the diff file you Read.${WALKERS.has(ref) && plan.walkGate ? ` Return \`hunks_reviewed\`: one entry per hunk you walked, \`{file, line, checked}\`, with \`line\` the hunk's first new-side line and \`checked\` naming in at most 15 words what you verified there; a run of identical mechanical hunks may share one entry with \`hunks: N\`. The filtered diff has ${plan.hunkCount} hunks; the script re-runs you if your entries cover fewer than ${Math.round(WALK_FLOOR * 100)}% of them or skip a file.` : ''} Return \`dismissed\`: every concern you noticed and decided not to report, \`{file, line, severity, concern}\`, with \`severity\` what it would be if real and \`concern\` the possible consequence in one sentence. A fresh skeptic judges them; checks that simply passed are not dismissals. If nothing applies, return {"findings": []} plus those lists. Follow your axis file's report-don't-adjudicate rule: the skeptic filters, not you.`
+
+const normPath = (plan, p) => (p.startsWith(`${plan.workdir}/`) ? p.slice(plan.workdir.length + 1) : p).replace(/^\.\//, '')
+
+// How much of the diff a walker accounted for. Deterministic: entries are deduped by
+// file:line, and a file with no entry at all is a gap however high the count looks.
+function walkCoverage(plan, r) {
+  const seen = new Set()
+  let covered = 0
+  for (const h of (Array.isArray(r?.hunks_reviewed) ? r.hunks_reviewed : [])) {
+    if (!h || typeof h.file !== 'string') continue
+    const key = `${normPath(plan, h.file)}:${h.line ?? ''}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    covered += Number.isInteger(h.hunks) && h.hunks > 1 ? h.hunks : 1
+  }
+  const walked = new Set([...seen].map(k => k.slice(0, k.lastIndexOf(':'))))
+  const missingFiles = plan.diffFiles.filter(f => !walked.has(normPath(plan, f)))
+  const short = covered < WALK_FLOOR * plan.hunkCount || missingFiles.length > 0
+  return { covered: Math.min(covered, plan.hunkCount), missingFiles, short }
+}
+
+const mergeFinderResults = (a, b) => ({
+  ...a,
+  findings: [...(a.findings || []), ...(b.findings || [])],
+  hunks_reviewed: [...(a.hunks_reviewed || []), ...(b.hunks_reviewed || [])],
+  dismissed: [...(a.dismissed || []), ...(b.dismissed || [])],
+})
 
 async function find(plan) {
   phase('Find')
-  const call = (ref, label, schema) => agent(
-    finderPrompt(plan, ref) + (schema === SOLO_SCHEMA ? ` This axis returns ${ref}.md's output shape: FINDINGS_SCHEMA fields plus optional escalate/escalate_reason.` : ''),
+  const call = (ref, label, schema, extra = '') => agent(
+    finderPrompt(plan, ref) + (schema === SOLO_SCHEMA ? ` This axis returns ${ref}.md's output shape: FINDINGS_SCHEMA fields plus optional escalate/escalate_reason.` : '') + extra,
     { model: 'opus', effort: plan.effort, agentType: FINDER, schema, label: `find:${label}`, phase: 'Find' }
   ).catch(() => null)
 
+  // A finder that returns nothing in a dozen seconds has not reviewed the PR. The walk
+  // gate turns that into a re-run instead of an approval (design rule 4).
+  const walkGaps = []
+  const walked = async (ref, label, schema) => {
+    const first = await call(ref, label, schema)
+    if (!first || first.escalate || !WALKERS.has(ref) || !plan.walkGate) return first
+    const cov = walkCoverage(plan, first)
+    if (!cov.short) return first
+    log(`${plan.tag}: ${label} walked ${cov.covered}/${plan.hunkCount} hunks${cov.missingFiles.length ? `, none in ${cov.missingFiles.length} file(s)` : ''} — re-running once`)
+    const already = (first.findings || []).map(f => `${f.file}:${f.line ?? ''} ${f.short_title}`)
+    const retry = await call(ref, `${label}:retry`, schema,
+      `\nCOVERAGE RETRY: a previous pass on this PR walked ${cov.covered} of ${plan.hunkCount} hunks${cov.missingFiles.length ? ` and no hunk in ${JSON.stringify(cov.missingFiles.slice(0, 30))}` : ''}. Walk the hunks it skipped, then the rest. Do not re-report what it already found: ${JSON.stringify(already)}. Do not escalate.`)
+    const merged = retry && !retry.escalate ? mergeFinderResults(first, retry) : first
+    const after = walkCoverage(plan, merged)
+    if (after.short) walkGaps.push({ axis: label, covered: after.covered, missingFiles: after.missingFiles })
+    return merged
+  }
+
   const fanOut = async () => ({
-    results: await parallel(plan.axes.map(ax => () => call(ax.ref, ax.key, FINDINGS_SCHEMA))),
+    results: await parallel(plan.axes.map(ax => () => walked(ax.ref, ax.key, FINDINGS_SCHEMA))),
     axesRun: plan.axes,
   })
 
-  if (!plan.soloAxis) return fanOut()
-  const solo = await call(plan.soloAxis, plan.soloAxis, SOLO_SCHEMA)
-  if (solo && !solo.escalate) return { results: [solo], axesRun: [{ key: plan.soloAxis }] }
+  if (!plan.soloAxis) return { ...(await fanOut()), walkGaps }
+  const solo = await walked(plan.soloAxis, plan.soloAxis, SOLO_SCHEMA)
+  if (solo && !solo.escalate) return { results: [solo], axesRun: [{ key: plan.soloAxis }], walkGaps }
   log(`${plan.tag}: ${plan.soloAxis} finder ${solo ? `escalated (${solo.escalate_reason || 'no reason given'})` : 'failed'} — running the full axis set`)
-  return fanOut()
+  return { ...(await fanOut()), walkGaps }
 }
 
 const isEvidenced = f => typeof f.evidence === 'string' && f.evidence.trim().length >= 20
 const SEV = { red: 3, yellow: 2, blue: 1 }
+const MAX_DISMISSED_PER_FINDER = 8
 
-// Re-key, dedup, gate on evidence, account for unexamined files. Pure JS.
+// A dismissed red/yellow concern becomes an uncertain `second-look` finding for the skeptic.
+// Only the concern travels, never the finder's reason for dropping it. Blue dismissals stay
+// dropped: a nit is not worth a skeptic's budget. The label must not say "dismissed": a post
+// stage that saw that word dropped skeptic-confirmed findings "since they were already dismissed".
+const dismissedAsCandidates = r => (Array.isArray(r?.dismissed) ? r.dismissed : [])
+  .filter(d => d && typeof d.file === 'string' && typeof d.concern === 'string' && d.concern.trim() && d.severity !== 'blue')
+  .slice(0, MAX_DISMISSED_PER_FINDER)
+  .map(d => ({
+    id: 'second-look', severity: d.severity === 'red' ? 'red' : 'yellow', file: d.file, line: d.line,
+    axis: 'second-look', lens: 'second-look', short_title: d.concern.trim().slice(0, 120), body: d.concern.trim(),
+    evidence: d.concern.trim(), verify_by: 'reachability', uncertain: true,
+  }))
+
+// Re-key, dedup, gate on evidence. Pure JS.
 function consolidate(plan, results, axesRun) {
   const failedAxes = axesRun.filter((_, i) => !results[i]).map(ax => ax.key)
   if (failedAxes.length) log(`${plan.tag}: finder axis failed — coverage reduced: ${failedAxes.join(', ')}`)
 
-  const raw = results.filter(Boolean).flatMap(r => r.findings).map((f, i) => ({ ...f, id: `${f.id || 'f'}~${i}` }))
+  const ok = results.filter(Boolean)
+  const candidates = ok.flatMap(dismissedAsCandidates)
+  if (candidates.length) log(`${plan.tag}: ${candidates.length} dismissed concern(s) sent to the skeptic for a second look`)
+  const raw = [...ok.flatMap(r => r.findings || []), ...candidates].map((f, i) => ({ ...f, id: `${f.id || 'f'}~${i}` }))
 
-  const norm = p => (p.startsWith(`${plan.workdir}/`) ? p.slice(plan.workdir.length + 1) : p).replace(/^\.\//, '')
-  const reporters = results.filter(r => r && Array.isArray(r.files_examined))
-  let coverageGaps = []
-  if (plan.changedFiles.length && reporters.length) {
-    const examined = new Set(reporters.flatMap(r => r.files_examined).map(norm))
-    coverageGaps = plan.changedFiles.filter(f => !examined.has(norm(f)))
-    if (coverageGaps.length) log(`${plan.tag}: coverage gaps — no finder examined: ${coverageGaps.slice(0, 10).join(', ')}${coverageGaps.length > 10 ? ` (+${coverageGaps.length - 10} more)` : ''}`)
-  }
+  const norm = p => normPath(plan, p)
 
   // Skip-paths from REVIEW.md: findings in generated/vendored files are not actionable.
   const skipped = plan.skipPaths.length ? raw.filter(f => plan.skipPaths.some(g => globMatch(g, norm(f.file || '')))) : []
@@ -379,7 +474,7 @@ function consolidate(plan, results, axesRun) {
   })
   if (downgradedCount) log(`${plan.tag}: evidence gate downgraded ${downgradedCount} unevidenced finding(s)`)
   log(`${plan.tag}: ${gated.length} findings after dedup`)
-  return { gated, failedAxes, coverageGaps }
+  return { gated, failedAxes }
 }
 
 // Minimal glob: `**` any depth, `*` within a segment, trailing `/` means prefix.
@@ -427,6 +522,7 @@ async function verify(plan, gated) {
   const mechanism = new Set(ok.flatMap(v => v.mechanism_ids || []))
   const unverifiedIds = new Set(ran.flatMap((g, i) => verdicts[i] ? [] : g.map(f => f.id)))
   const corrections = new Map(ok.flatMap(v => v.corrected_evidence || []).map(c => [c.id, c.evidence]))
+  const settleBy = new Map(ok.flatMap(v => v.unsettled || []).filter(u => u?.settle_by).map(u => [u.id, u.settle_by]))
 
   const survivors = toVerify.filter(f => !killed.has(f.id)).map(f => {
     const g = confirmed.has(f.id) ? { ...f, uncertain: false, severity: f.downgraded_from || f.severity }
@@ -434,7 +530,7 @@ async function verify(plan, gated) {
         // Unlisted is NOT verified. A finding the skeptic returned without
         // classifying was never refuted and never confirmed, so it goes to the
         // post stage as uncertain rather than inheriting a clean bill of health.
-        : { ...f, uncertain: true }
+        : { ...f, uncertain: true, ...(settleBy.has(f.id) ? { settle_by: settleBy.get(f.id) } : {}) }
     return corrections.has(f.id) ? { ...g, evidence: corrections.get(f.id) } : g
   })
 
@@ -447,13 +543,87 @@ async function verify(plan, gated) {
   return { verified: survivors.concat(passThrough), skepticNote }
 }
 
+// ── Self-answer gate ──────────────────────────────────
+// A finding the skeptic could not settle posts as a question to the author: a `confirm`
+// thread (mechanism) or a Couldn't verify line (uncertain). Before it does, a cold Sonnet
+// answerer gets one try at settling it from the repo, and a Haiku refuter checks its
+// citations. The answerer sees only the claim and its location, never the finder's evidence
+// or the skeptic's notes: an answerer told why the first agent was unsure inherits it.
+// The script, not an agent, decides the disposition:
+//   resolved + holds     → confirmed, posted as a plain finding with the citations
+//   resolved + not holds → dropped and logged (a red, or a red the evidence gate downgraded,
+//                          is never dropped on the gate's word)
+// Comments and docs the PR itself adds are not evidence: the author cannot settle a finding
+// against their own change by writing "this is safe" next to it.
+//   anything else        → unchanged; a crashed agent is never a vote
+const GATE_CAP = 6
+const GATE_BAR = 75
+const asksAuthor = f => (f.mechanism || f.uncertain) && f.severity !== 'blue' && !f.pre_existing
+
+const gateQuestion = f => ({
+  claim: f.short_title, file: f.file, line: f.line,
+  ...(f.settle_by ? { deciding_fact: f.settle_by } : {}),
+})
+
+const couldResolve = a => !!a && a.answered === true && typeof a.holds === 'boolean' &&
+  Array.isArray(a.citations) && a.citations.length > 0 &&
+  typeof a.confidence === 'number' && a.confidence >= GATE_BAR
+
+async function selfAnswer(plan, verified) {
+  const asked = verified.filter(asksAuthor)
+    .sort((a, b) => (SEV[b.severity] || 0) - (SEV[a.severity] || 0))
+  if (!asked.length) return verified
+  const gated = asked.slice(0, GATE_CAP)
+  if (asked.length > gated.length) log(`${plan.tag}: gate cap reached — ${asked.length - gated.length} question(s) go to the author unchecked`)
+
+  const outcomes = await parallel(gated.map((f, i) => async () => {
+    const q = gateQuestion(f)
+    const a = await agent(
+      `Read ${REF}/self-answer.md. Work in ${plan.workdir} — cd there. This PR's diff, whose added lines are NOT evidence: ${plan.diffPath}. Question: ${JSON.stringify(q)}\nReturn GATE_ANSWER_SCHEMA.`,
+      { model: 'sonnet', effort: 'low', agentType: SHELL, schema: GATE_ANSWER_SCHEMA, label: `gate:answer:${i + 1}`, phase: 'Verify' }
+    ).catch(() => null)
+    if (!couldResolve(a)) return null
+    const r = await agent(
+      `Read ${REF}/self-answer-refute.md. Work in ${plan.workdir} — cd there. This PR's diff: ${plan.diffPath}. Question: ${JSON.stringify(q)}\nAnswer: ${JSON.stringify(a.answer || '')}\nCitations: ${JSON.stringify(a.citations)}\nReturn GATE_REFUTE_SCHEMA.`,
+      { model: 'haiku', effort: 'low', agentType: SHELL, schema: GATE_REFUTE_SCHEMA, label: `gate:refute:${i + 1}`, phase: 'Verify' }
+    ).catch(() => null)
+    return r && r.refuted === false ? a : null
+  }))
+
+  const resolved = new Map(gated.map((f, i) => [f.id, outcomes[i]]).filter(([, a]) => a))
+  const out = []
+  for (const f of verified) {
+    const a = resolved.get(f.id)
+    if (!a) { out.push(f); continue }
+    const cited = `${a.answer || ''} [${a.citations.join(', ')}]`.trim()
+    if (a.holds) {
+      const { settle_by, ...rest } = f
+      out.push({ ...rest, uncertain: false, mechanism: false, evidence: `${f.evidence || ''} Settled from the repo: ${cited}`.trim() })
+    } else if (f.severity === 'red' || f.downgraded_from === 'red') {
+      out.push(f)
+    } else {
+      log(`${plan.tag}: gate dropped "${f.short_title}" (${f.file}:${f.line ?? '?'}): ${cited}`)
+    }
+  }
+  const held = [...resolved.values()].filter(a => a.holds).length
+  log(`${plan.tag}: gate settled ${resolved.size}/${gated.length} question(s) from the repo (${held} confirmed, ${verified.length - out.length} dropped)`)
+  return out
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // Main
 // ═════════════════════════════════════════════════════════════════════════════
 
 async function runPr() {
   const { url, dryRun = false } = _args
-  const forceFull = _args.forceFull === true
+  // Frozen replay (the eval harness): review a pinned head against a pinned base, as the
+  // PR's first reviewer saw it, even after the PR merged. Dry runs only: a review composed
+  // for a commit that is not the PR's head must never be posted.
+  const SHA = /^[0-9a-f]{40}$/
+  const replay = SHA.test(_args.headSha || '') && SHA.test(_args.baseSha || '')
+  if ((_args.headSha || _args.baseSha) && !replay) return 'failed: replay-needs-headSha-and-baseSha'
+  if (replay && !dryRun) return 'failed: replay-requires-dry-run'
+  const forceFull = _args.forceFull === true || replay
 
   // ONE anchored parse, used for both validation and the owner/repo/number split —
   // two regexes drift, and the looser one decides what gets reviewed. Anchored after
@@ -482,7 +652,9 @@ async function runPr() {
   // ── Triage ────────────────────────────────────────────────────────────────
   phase('Triage')
   const triage = await agent(`Read ${REF}/triage.md and triage this PR: ${url}. Return TRIAGE_SCHEMA JSON only.`,
-    { model: 'haiku', effort: 'low', agentType: SHELL, schema: TRIAGE_SCHEMA, label: 'triage', phase: 'Triage' }).catch(() => null)
+    // Medium, not low: triage makes the two judgement calls that steer every later stage —
+    // the stated-intent claims the finders test, and the deep triggers that pick the route.
+    { model: 'haiku', effort: 'medium', agentType: SHELL, schema: TRIAGE_SCHEMA, label: 'triage', phase: 'Triage' }).catch(() => null)
   if (!triage) return 'failed: triage-skipped'
   const tag = `${triage.repo}#${triage.number}`
 
@@ -494,6 +666,11 @@ async function runPr() {
     triage.diff_base = `origin/${triage.base_ref || 'HEAD'}`
     log(`${tag}: forced full re-review (already-reviewed skip bypassed)`)
   }
+  if (replay) {
+    triage.head_sha = _args.headSha
+    triage.diff_base = _args.baseSha
+    log(`${tag}: frozen replay of ${_args.headSha.slice(0, 8)} against ${_args.baseSha.slice(0, 8)} (dry run)`)
+  }
   // diff_base reaches worktree.md as shell source. It is derived from the repo's own
   // base branch name, and git permits `$`, backticks, quotes and `;` in a ref, so a
   // crafted base branch on a repo we do not control could execute during setup.
@@ -503,7 +680,7 @@ async function runPr() {
     return 'failed: unsafe-diff-base'
   }
 
-  const skipStatus = computeSkip(triage, policy, forceFull)
+  const skipStatus = computeSkip(triage, policy, forceFull, replay)
   if (skipStatus) { log(`${tag}: ${skipStatus}`); return skipStatus }
 
   const o = triage.observed || {}
@@ -527,6 +704,7 @@ async function runPr() {
 
   const tinyBounds = Number.isInteger(adds) && Number.isInteger(dels) && adds + dels <= 15 &&
     prFiles.length >= 1 && prFiles.length <= 2 && !prFiles.some(f => RISKY_PATH.test(f))
+  // forceFull covers replay: triage's diff is the live head's, not the pinned commit's.
   const expressAllowed = tinyBounds && !forceFull && !selfAuthored && !stopLabel &&
     !policy.no_auto_approve && descriptionGaps.length === 0 &&
     // A semantic deep trigger outranks a small diff: 15 lines of queue or auth code
@@ -561,7 +739,7 @@ async function runPr() {
 
   // ── Setup ─────────────────────────────────────────────────────────────────
   phase('Setup')
-  const wt = await agent(`Read ${REF}/worktree.md and run SETUP for ${projectPath} #${urlNumber} with diff base ${triage.diff_base}. Return WORKTREE_SCHEMA.`,
+  const wt = await agent(`Read ${REF}/worktree.md and run SETUP for ${projectPath} #${urlNumber} with diff base ${triage.diff_base}${replay ? ` and head pin ${triage.head_sha}` : ' and no head pin'}. Return WORKTREE_SCHEMA.`,
     { model: 'haiku', effort: 'low', agentType: SHELL, schema: WORKTREE_SCHEMA, label: 'worktree:setup', phase: 'Setup' }).catch(() => null)
   if (!wt || !wt.ok || !wt.path) return `failed: worktree-setup (${wt?.error || 'skipped-or-unknown'})`
 
@@ -586,21 +764,32 @@ async function runPr() {
     const soloAxis = deepTriggers.length ? null : 'light'
     if (!soloAxis) log(`${tag}: ${deepTriggers.join(', ')} — skipping the light pass, running diff-review + domain-safety`)
 
+    // What the walk gate measures against: the diff actually on disk, so an incremental
+    // review counts the delta's hunks and a replay counts the pinned commit's.
+    const diffFiles = (Array.isArray(wt.diff_files) ? wt.diff_files : []).filter(f => typeof f === 'string' && f)
+    const hunkCount = Number.isInteger(wt.hunk_count) ? wt.hunk_count : 0
+
     const plan = {
       tag,
       workdir: wt.path,
       diffPath: wt.diff_path || `${wt.path}/.review/pr.diff`,
-      effort: 'low',
-      // The docs lens is the only one that reaches outside the code, so it is the only one
-      // that gets its own calls rather than diluting the others' budget.
-      toolBudget: 12 + (docsTree.length ? 2 : 0),
+      // Medium on Find and Verify. At low, finders read the diff, thought once and returned
+      // [] in ~15s on PRs other reviewers found ten issues in.
+      effort: 'medium',
+      // The walk procedure reads each changed file, so the budget scales with them. The
+      // docs lens reaches outside the code and gets its own calls on top.
+      toolBudget: Math.min(40, 10 + 2 * diffFiles.length) + (docsTree.length ? 2 : 0),
       docsTree,
       axes,
       soloAxis,
       statedIntent: Array.isArray(triage.stated_intent) ? triage.stated_intent.slice(0, 6) : [],
       mustCheck: policy.must_check,
       skipPaths: policy.skip_paths,
-      changedFiles: (triage.review_mode === 'full' && !bigPR) ? prFiles : [],
+      diffFiles,
+      hunkCount,
+      // Past ~150 files a per-hunk account is not credible from one agent; the post stage
+      // is told coverage was only partially tracked instead.
+      walkGate: !bigPR && hunkCount > 0 && diffFiles.length > 0,
       diffScope: (triage.review_mode === 'incremental'
         ? `PR: ${projectPath}#${urlNumber}. Review ONLY the delta diff ${triage.diff_base}..${triage.head_sha}. Full files are readable from the worktree for context. If git cannot resolve ${triage.diff_base}, run \`git fetch origin ${triage.diff_base}\` in the worktree; if it STILL fails, review the full PR diff vs the remote base branch instead and note that the delta base was unfetchable.`
         : `PR: ${projectPath}#${urlNumber}. Review the full PR diff (base ${triage.diff_base}).`),
@@ -624,22 +813,32 @@ Return CONTEXT_SCHEMA (pr_node_id = the .id field; labels = label names). No pro
       ? Promise.resolve(triage.pr_context)
       : (log(`${tag}: triage returned no pr_context — fetching it with a fallback agent`), contextAgent())
 
-    const { results, axesRun } = await find(plan)
-    const prContext = await ctxPromise
+    const { results, axesRun, walkGaps } = await find(plan)
+    const livePrContext = await ctxPromise
+    // A replay stands in for the PR's first reviewer, so the threads that came later are
+    // the answer key, not context: the post stage must not see them.
+    const prContext = replay && livePrContext ? { ...livePrContext, comments: [], reviews: [] } : livePrContext
 
     if (results.every(r => !r)) {
       log(`${tag}: ALL finder axes failed — aborting, nothing was reviewed`)
       return 'failed: all-finders-failed'
     }
-    const { gated, failedAxes, coverageGaps } = consolidate(plan, results, axesRun)
-    const { verified, skepticNote } = await verify(plan, gated)
+    const { gated, failedAxes } = consolidate(plan, results, axesRun)
+    const { verified: skeptic, skepticNote } = await verify(plan, gated)
+    // A failed skeptic leaves findings unverified on purpose; the gate must not quietly
+    // confirm what the post stage has been told to present as unverified.
+    const verified = skepticNote ? skeptic : await selfAnswer(plan, skeptic)
 
     // ── Post ────────────────────────────────────────────────────────────────
     phase('Post')
     const notes = []
+    if (replay) notes.push('REPLAY: a frozen dry-run replay of an earlier commit. Treat the PR as having no prior reviews or threads; skip reconcile.md\'s freshness re-check and CI rule.')
     if (failedAxes.length) notes.push(`NOTE: these finder axes FAILED this run and produced no coverage: ${failedAxes.join(', ')}. Word the scope line so it does not imply that coverage happened.`)
-    if (coverageGaps.length) notes.push(`Coverage gaps — changed files NO finder reports examining: ${JSON.stringify(coverageGaps.slice(0, 30))}${coverageGaps.length > 30 ? ` (+${coverageGaps.length - 30} more)` : ''}. Do not imply full coverage; word the scope line honestly.`)
-    else if (bigPR) notes.push('NOTE: this PR changes >150 files — the merge-noise file-scope guard and coverage accounting were disabled. Word the scope line to reflect partial tracking.')
+    for (const g of walkGaps) {
+      log(`${tag}: ${g.axis} still short after retry: ${g.covered}/${plan.hunkCount} hunks`)
+      notes.push(`Coverage gap — even after a retry the ${g.axis} finder walked only ${g.covered} of ${plan.hunkCount} hunks${g.missingFiles.length ? `, and none in ${JSON.stringify(g.missingFiles.slice(0, 30))}` : ''}. Do not imply full coverage; word the scope line honestly. This is a hard gate: outcome is comment.`)
+    }
+    if (bigPR) notes.push('NOTE: this PR changes >150 files — the merge-noise file-scope guard and per-hunk coverage accounting were disabled. Word the scope line to reflect partial tracking.')
     if (wt.filtered_out?.length) notes.push(`Noise filter excluded these paths from review (lockfiles, vendored, generated, build output): ${JSON.stringify(wt.filtered_out.slice(0, 20))}. Mention only if a finding would have needed them.`)
     const liveIds = verified.filter(f => f.used_live_data).map(f => f.id)
     if (liveIds.length) notes.push(`LIVE-DATA FILTER — these finding ids leaned on a live system query: ${JSON.stringify(liveIds)}. Keep the conclusion, strip every concrete value that came from the query. A claim you cannot state without quoting live data must be dropped or reworded as a question.`)

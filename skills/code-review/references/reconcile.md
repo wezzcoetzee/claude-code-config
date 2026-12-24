@@ -15,7 +15,7 @@ Parse `{owner}`, `{repo}`, `{number}` from the URL. `PR CONTEXT` is in your prom
 deferrals, test plan, inline threads and review threads. **Do NOT re-fetch any of it.** Exactly
 two fetches are sanctioned before composing:
 
-**Freshness re-check (mandatory).** Reviewers, especially per-push bots, may have posted since
+**Freshness re-check (mandatory unless a REPLAY note says to skip it).** Reviewers, especially per-push bots, may have posted since
 triage. Re-fetch ONLY the reviews list and merge anything missing:
 
 ```bash
@@ -42,7 +42,7 @@ sites) into ONE finding: clearest write-up, highest severity.
 2. **Drop the inline thread, agree in discussion**: another reviewer raised it and their concern
    is still OPEN. Record `(reviewer_login, brief_topic, stance: agree, severity)`. **Carry the
    severity**: dedup must not launder a blocking finding into a non-blocking discussion item.
-   **Bot reviewers (Copilot, CodeRabbit, standards bots, vetsoft-emu) get a harder test** (Brooke's
+   **Bot reviewers (Copilot, CodeRabbit, standards bots) get a harder test** (Brooke's
    rule): agree only when you can point at the defect in the diff yourself; otherwise stay silent.
 3. **Keep**: neither acknowledged by the author nor raised by anyone else.
 
@@ -77,6 +77,8 @@ Any of these **forces outcome to `comment`. Never approve, however clean:**
 - a NOTE saying `no_auto_approve` is set for this repo
 - a NOTE saying `block_on_missing_description` is set AND description gaps exist
 - a NOTE saying the PR is self-authored (GitHub blocks self-approval; see posting.md heading)
+- a NOTE naming a coverage gap: a finder could not account for the diff's hunks even after a retry,
+  so an approval would vouch for code nobody walked
 
 ## 5. Decide outcome
 

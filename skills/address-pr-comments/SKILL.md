@@ -1,7 +1,7 @@
 ---
 name: address-pr-comments
 description: Use when the user asks to address, handle, or resolve PR comments or review threads.
-allowed-tools: Bash(gh api:*), Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr comment:*), Bash(git pull:*), Bash(git add:*), Bash(git commit:*), Bash(git push), Bash(sed -n:*), Read, Edit, Grep, Glob
+allowed-tools: Bash(gh api:*), Bash(gh pr view:*), Bash(gh pr diff:*), Bash(gh pr comment:*), Bash(git pull:*), Bash(git add:*), Bash(git commit:*), Bash(git push), Bash(gh stack:*), Bash(sed -n:*), Read, Edit, Grep, Glob
 metadata:
   harness: [claude, codex]
   platform: [darwin, linux]
@@ -65,17 +65,26 @@ Widen the window, or read the file in full, whenever the window is not self-cont
 
 ## Step 3 — Evaluate and address each comment
 
-Verify every bot finding against the source before changing code. Be skeptical of comments that are vague, nitpicky, or subjective. Comments from `vetsoft-emu` and `copilot` warrant extra scrutiny — they are often nitpicky and not worth addressing.
+Treat every comment as a claim to test, not a verdict to rate. Bots and people get the same bar: review bots file many nits and some wrong findings, but the code decides, never the author. For each thread, in this order:
 
-For each unresolved thread, classify as **needs fix** or **needs discussion**, then act:
+1. **Question.** Restate the claim as one question the code can answer. `client.ts:88 is unbounded` becomes *does any input reach this retry loop without a cap?*
+2. **Check.** Answer it with tool calls made after reading the comment: callers, tests, types, or a run of the test or typecheck when the claim is executable. The commented line alone is never enough.
+3. **Refute.** Try once to break the answer you lean toward. Real: name the call path that triggers it. Not real: name what prevents it. Neither: it is ambiguous (see below).
+4. **Classify** only then, as **needs fix** or **needs discussion**, and act:
 
 **Needs fix** (legitimate issue, bug, or improvement):
-- Make the code change
+- Make the code change, at every instance in the diff (below)
 - Reply to the thread explaining what you changed
 - Resolve it, using the thread `id` from Step 1:
   ```bash
   gh api graphql -f query='mutation($id:ID!){ resolveReviewThread(input:{threadId:$id}){ thread{ isResolved } } }' -f id="<thread_id>"
   ```
+
+**Fix the same problem everywhere in the diff.** A reviewer names one instance, and the next round names the next one. Before you change code, name the problem in one line: the rule that broke, not the line that broke it. Then search the PR's diff (`gh pr diff {pr_number}`) for other instances: the other branch of the same function, the error path beside the success path, a copy of the same code, the sibling entries of a list or enum. Fix them together, and say so in the reply: `Fixed, along with the same gap in foo.ts:40.`
+
+- Search only the lines this PR adds or changes. Code it did not touch is out of scope, even in a changed file.
+- Search only for the same problem. No other improvements.
+- An instance outside the diff gets one line in the reply, and no fix.
 
 **Needs discussion** (current code is correct or suggestion wouldn't improve it):
 - Reply with a respectful explanation of why the current approach was chosen, acknowledging the reviewer's perspective
@@ -84,10 +93,10 @@ For each unresolved thread, classify as **needs fix** or **needs discussion**, t
 
 If ambiguous or unsure, ask the user before responding.
 
-If a review bot leaves feedback you believe is not worth addressing, reply and resolve the comment. Format comments left on the user's behalf as:
+If a review bot leaves feedback you believe is not worth addressing, reply and resolve the comment. Format comments left on the user's behalf as, with `<LOGIN>` from `gh api user --jq .login`:
 
 ```md
-[MODEL-SLUG] RESPONDING ON BEHALF OF <GIT USER NAME>
+[MODEL-SLUG] RESPONDING ON BEHALF OF <LOGIN>
 -----
 [actual reply]
 ```
@@ -95,3 +104,5 @@ If a review bot leaves feedback you believe is not worth addressing, reply and r
 ## Step 4 — Commit, push, and report
 
 If any fixes were made, stage only changed files, commit with "Address PR review comments", and push. Then summarize: how many fixed, how many responded to with reasoning, and any that need the user's input.
+
+On a stacked PR (`gh stack view --json 2>/dev/null` exits 0), don't commit the fix on top. Put it on the layer that owns the code, then rebase upstack and run `gh stack push` instead of `git push`, as [`../create-pull-request/references/stacked-prs.md`](../create-pull-request/references/stacked-prs.md) describes.

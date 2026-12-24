@@ -1,6 +1,6 @@
 # Capturing and attaching screenshots
 
-Reached from step 7 of the skill, after every gate there passed. The parts below are lettered so that "step N" always means a step of the skill.
+Reached from step 4 of the skill, after every gate there passed. The parts below are lettered so that "step N" always means a step of the skill.
 
 ## A. Pick the shots
 
@@ -39,7 +39,7 @@ Open each file with the Read tool and look at it. Keep it only when all of these
 - *Before* and *after* frame the same view, so the difference is the change.
 - It shows no tokens, keys, emails, names or other real data.
 
-Retake any image that fails, or drop it. A misleading screenshot is worse than none. Use a PNG, JPG or GIF for stills and an MP4 for recordings, and `gh` rejects files it can't attach. If no image survives, go back to step 7 and handle it as a failed gate.
+Retake any image that fails, or drop it. A misleading screenshot is worse than none. Use a PNG, JPG or GIF for stills and an MP4 for recordings, and `gh` rejects files it can't attach. If no image survives, go back to step 4 and handle it as a failed gate.
 
 ## D. Reference them in the body
 
@@ -53,4 +53,4 @@ Retake any image that fails, or drop it. A misleading screenshot is worse than n
 | ![Settings before](/tmp/pr-shots-1a2b3c4/before-settings.png) | ![Settings after](/tmp/pr-shots-1a2b3c4/after-settings.png) |
 ```
 
-Drop the *Before* column when there are no *before* shots. Then go back to the skill and create the PR as described in step 8.
+Drop the *Before* column when there are no *before* shots. Then go back to the skill and create the PR as described in step 5.

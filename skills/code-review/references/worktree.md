@@ -2,14 +2,16 @@
 
 ## Setup — return WORKTREE_SCHEMA
 
-Given owner/repo/number and a diff base. Resolve the PR head yourself.
+Given owner/repo/number, a diff base, and a head pin or "no head pin". Resolve the PR head
+yourself unless a pin is given.
 
 **Run this as ONE Bash call, exactly as written.** Variables do not survive between calls.
-Substitute `{owner}`, `{repo}`, `{number}`, `{diff_base}` and run the whole block.
+Substitute `{owner}`, `{repo}`, `{number}`, `{diff_base}` and `{head_pin}` (the pinned SHA, or
+nothing when your prompt says "no head pin") and run the whole block.
 
 ```bash
 set -u
-owner="{owner}"; repo="{repo}"; number="{number}"; diff_base="{diff_base}"
+owner="{owner}"; repo="{repo}"; number="{number}"; diff_base="{diff_base}"; head_pin="{head_pin}"
 
 # Reuse a local clone only if its origin points at THIS repo.
 main_clone=
@@ -35,6 +37,12 @@ git fetch origin
 # of the same repo race on it (Denny's parallel-safety rule, Keith's recipe).
 git fetch origin "+refs/pull/$number/head:refs/pr-review/$number"
 head_sha=$(git rev-parse "refs/pr-review/$number")
+# A pinned head (frozen eval replay) reviews that commit, not the PR's current head.
+if [ -n "$head_pin" ]; then
+  git cat-file -e "$head_pin^{commit}" 2>/dev/null || git fetch origin "$head_pin"
+  git cat-file -e "$diff_base^{commit}" 2>/dev/null || git fetch origin "$diff_base"
+  head_sha=$(git rev-parse "$head_pin^{commit}")
+fi
 
 wt="/tmp/pr-review-wt-${owner//\//-}-$repo-$number-${head_sha:0:8}"
 git worktree remove --force "$wt" 2>/dev/null || true
@@ -63,6 +71,11 @@ echo "DIFF_PATH=$wt/.review/pr.diff"
 echo "RAW_LINES=$(wc -l < "$wt/.review/pr.raw.diff" | tr -d ' ')"
 echo "FILTERED_LINES=$(wc -l < "$wt/.review/pr.diff" | tr -d ' ')"
 echo "FILTERED_OUT_BEGIN"; cat "$wt/.review/filtered_out.txt"; echo "FILTERED_OUT_END"
+# What the finders' per-hunk walk is counted against.
+echo "HUNK_COUNT=$(grep -c '^@@' "$wt/.review/pr.diff" || true)"
+echo "DIFF_FILES_BEGIN"
+git -C "$wt" diff --name-only --diff-filter=d "$base_resolved...$head_sha" | grep -vxF -f "$wt/.review/filtered_out.txt" || true
+echo "DIFF_FILES_END"
 ```
 
 Take every value from stdout; do not re-derive anything in a second call. If a `git fetch` or
@@ -70,7 +83,8 @@ worktree command fails with a lock or ref-contention error, another review of th
 running in the same clone: wait ~5 seconds and re-run the whole block once.
 
 Return `{ ok: true, path, head_sha, main_clone, diff_path, raw_lines, filtered_lines,
-filtered_out: [paths] }`, or `{ ok: false, error }` on any failure.
+filtered_out: [paths], hunk_count, diff_files: [paths] }`, or `{ ok: false, error }` on any
+failure. `hunk_count` is an integer; `diff_files` is every line between the DIFF_FILES markers.
 
 ## Teardown (idempotent)
 
