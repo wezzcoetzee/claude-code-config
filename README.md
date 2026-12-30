@@ -6,6 +6,8 @@ My personal Claude Code configuration - mostly not created by me, but sourced fr
 
 ### Option 1: Git Clone
 
+Git only clones into a `~/.claude` that is missing or empty. If you already have one, use Option 2.
+
 ```bash
 git clone https://github.com/wezzcoetzee/claude-code-config.git ~/.claude
 ```
@@ -17,9 +19,10 @@ git clone https://github.com/wezzcoetzee/claude-code-config.git ~/.claude
 git clone https://github.com/wezzcoetzee/claude-code-config.git /tmp/claude-config
 
 # Copy what you need
+mkdir -p ~/.claude/{skills,agents,hooks}
 cp -r /tmp/claude-config/skills/* ~/.claude/skills/
 cp -r /tmp/claude-config/agents/* ~/.claude/agents/
-cp -r /tmp/claude-config/hooks ~/.claude/hooks
+cp -r /tmp/claude-config/hooks/* ~/.claude/hooks/
 ```
 
 Some skills lean on each other or on agents: `code-review` needs the three `review-*` agents and Claude Code's Workflow tool, `cleanup` and `greenfield` fan out `code-auditor`, `full-send` chains `consult-council`, `create-pull-request` and `babysit-pr`, `fix-up-pr` and the `guard-pr-poll.sh` hook use the `babysit-pr` waiter, `principle-skepticism` scores with `principle-risk`, and `principle-html-communication` defers to `principle-ui`. The git skills share `create-pull-request/references/stacked-prs.md`. Copy those together.
@@ -28,7 +31,7 @@ Some skills lean on each other or on agents: `code-review` needs the three `revi
 
 ### Skills (`skills/`)
 
-Model-invoked capabilities Claude applies automatically.
+Claude applies these automatically, except `cleanup`, which you run as `/cleanup`.
 
 | Skill | Description |
 |-------|-------------|
