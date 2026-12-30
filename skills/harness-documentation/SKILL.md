@@ -19,7 +19,7 @@ Follow the layout the repo already has. In a repo with none, start with the firs
 | `docs/adr/` | One decision per file, through the `create-adr` skill |
 | `docs/<topic>.md` | Depth one area needs: security, reliability, the data model |
 
-`AGENTS.md` is canonical. When a repo has both it and `CLAUDE.md`, move anything unique out of `CLAUDE.md` before reducing it to `See [AGENTS.md](AGENTS.md).`
+`AGENTS.md` is canonical. When a repo has both it and `CLAUDE.md`, move anything unique out of `CLAUDE.md`, then delete it. Don't leave a pointer behind: Claude Code (2.1.277 and later) reads `AGENTS.md` natively, but only when there is no `CLAUDE.md`, and a markdown link doesn't import the file.
 
 ## Writing
 
