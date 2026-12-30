@@ -54,3 +54,7 @@ I wanted to share my preferences with you, so when we're working together we're 
 - *Rebase onto the latest main before opening*. Stale branches conflicts and waste review rounds.
 - When asked to monitor or babysit a PR: poll checks and comments newer than the last push; verify each bot finding against the source before acting on it; fix real ones and dismiss false positives with a written reason; fix ci failures, distringuiding real breaks from known infra flakes. If nothing is new, stay quiet - do not post filler comments. Stop when the repo's review bots are green on the last commit
 - Merge only per the disposition given in the request (merge when green, or stop and report). if none was given, report and ask.
+
+## The claude-code-config repo
+
+- When changing skills, agents or hooks in the `claude-code-config` repo, read its `ARCHITECTURE.md` first.
